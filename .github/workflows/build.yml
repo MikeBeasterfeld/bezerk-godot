@@ -1,0 +1,116 @@
+# Builds the Windows exe from main, like build.ps1: the sim first, then the export, and a
+# GitHub Release holding Bezerk.<stamp>.zip (the exe).
+# Runs on a push to main that changes the game (not one touching only notes, tests, tools or CI: see
+# paths-ignore), or from the Actions tab ("Run workflow"; main only).
+name: Build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:              # not in the game: a push touching only these builds nothing
+      - "**.md"
+      - "tests/**"
+      - "tools/**"
+      - ".github/**"
+      - ".claude/**"
+      - ".gitignore"
+      - ".gitattributes"
+      - "build.ps1"
+  workflow_dispatch:
+    inputs:
+      skip_sim:
+        description: Skip the sim (like build.ps1 -SkipTests)
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-main
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: 4.7.2
+
+jobs:
+  sim:
+    if: github.ref == 'refs/heads/main' && !inputs.skip_sim
+    uses: ./.github/workflows/sim.yml
+
+  build:
+    needs: sim
+    # runs when the sim passed, or was skipped on purpose; never off another branch
+    if: always() && github.ref == 'refs/heads/main' && (needs.sim.result == 'success' || (needs.sim.result == 'skipped' && inputs.skip_sim))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write          # to make the release
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache Godot
+        id: godot-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/godot
+          key: godot-${{ env.GODOT_VERSION }}-linux-x86_64
+
+      - name: Download Godot
+        if: steps.godot-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/godot
+          cd ~/godot
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q godot.zip
+          rm godot.zip
+          mv Godot_v${GODOT_VERSION}-stable_linux.x86_64 godot
+          chmod +x godot
+
+      # The templates only come as one 1.2 GB .tpz: download it once, keep just the Windows one.
+      - name: Cache the Windows export template
+        id: templates-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/godot/export_templates/${{ env.GODOT_VERSION }}.stable
+          key: templates-${{ env.GODOT_VERSION }}-windows-release
+
+      - name: Download the Windows export template
+        if: steps.templates-cache.outputs.cache-hit != 'true'
+        run: |
+          dest=~/.local/share/godot/export_templates/${GODOT_VERSION}.stable
+          mkdir -p "$dest"
+          curl -fsSL -o /tmp/templates.tpz "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -j /tmp/templates.tpz templates/windows_release_x86_64.exe templates/version.txt -d "$dest"
+          rm /tmp/templates.tpz
+          ls -la "$dest"
+
+      - name: Cache imported assets
+        uses: actions/cache@v6
+        with:
+          path: .godot
+          key: import-${{ env.GODOT_VERSION }}-${{ hashFiles('asset/**', 'player/**', 'enemy/**', 'level/**', 'project.godot') }}
+          restore-keys: import-${{ env.GODOT_VERSION }}-
+
+      - name: Import
+        run: |
+          mkdir -p tmp && touch tmp/.gdignore
+          ~/godot/godot --headless --path . --import > tmp/import_out.txt 2>&1 || { tail -n 40 tmp/import_out.txt; echo "The import failed."; exit 1; }
+
+      - name: Export
+        run: |
+          set -o pipefail      # the export's own exit code, through the tail
+          stamp=$(TZ=America/Chicago date +%Y%m%d%H%M)
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+          mkdir -p build/windows/Bezerk.$stamp
+          exe=build/windows/Bezerk.$stamp/Bezerk.$stamp.exe
+          ~/godot/godot --headless --path . --export-release "Windows Desktop" "$exe" 2>&1 | tail -n 20
+          test -s "$exe" || { echo "The export made no exe."; exit 1; }
+          (cd build/windows && zip -qr Bezerk.$stamp.zip Bezerk.$stamp)
+          ls -la build/windows build/windows/Bezerk.$stamp
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          subject=$(git log -1 --format=%s)
+          notes=$(printf 'Built from %s (%s).\n\nThe exe is unsigned: Windows may say "Windows protected your PC" the first time. Choose More info, then Run anyway.' "${GITHUB_SHA::7}" "$subject")
+          gh release create "build-$STAMP" "build/windows/Bezerk.$STAMP.zip" \
+            --target "$GITHUB_SHA" --title "Build $STAMP" --notes "$notes"
