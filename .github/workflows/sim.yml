@@ -1,0 +1,86 @@
+# Runs the gameplay checks (tests/sim.gd) headless on Linux for every pull request. On main the
+# build workflow (build.yml) runs it first, through workflow_call.
+# The same checks as `tests/sim.gd` in CLAUDE.md; a FAIL line or no "SIM DONE" fails the run.
+name: Sim
+
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+concurrency:
+  group: sim-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: 4.7.2
+
+jobs:
+  sim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache Godot
+        id: godot-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/godot
+          key: godot-${{ env.GODOT_VERSION }}-linux-x86_64
+
+      - name: Download Godot
+        if: steps.godot-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/godot
+          cd ~/godot
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q godot.zip
+          rm godot.zip
+          mv Godot_v${GODOT_VERSION}-stable_linux.x86_64 godot
+          chmod +x godot
+
+      - name: Cache imported assets
+        uses: actions/cache@v6
+        with:
+          path: .godot
+          key: import-${{ env.GODOT_VERSION }}-${{ hashFiles('asset/**', 'player/**', 'enemy/**', 'level/**', 'project.godot') }}
+          restore-keys: import-${{ env.GODOT_VERSION }}-
+
+      - name: Import
+        run: |
+          mkdir -p tmp && touch tmp/.gdignore
+          ~/godot/godot --headless --path . --import > tmp/import_out.txt 2>&1 || { tail -n 40 tmp/import_out.txt; echo "The import failed."; exit 1; }
+          grep -iE "error|warn" tmp/import_out.txt || true     # (shown, not fatal)
+
+      - name: Run the sim
+        run: |
+          set +e
+          timeout 600 ~/godot/godot --headless --path . -s tests/sim.gd > tmp/sim_out.txt 2>&1
+          code=$?
+          set -e
+          grep -E "^FAIL " tmp/sim_out.txt || true
+          grep -E "SIM DONE" tmp/sim_out.txt || echo "The sim never finished (exit $code): a script error or a hang. Last lines:"
+          tail -n 40 tmp/sim_out.txt
+          {
+            echo "### Sim"
+            echo
+            if grep -q "SIM DONE" tmp/sim_out.txt; then
+              echo "$(grep -c '^ok ' tmp/sim_out.txt) checks passed, $(grep -c '^FAIL ' tmp/sim_out.txt) failed."
+            else
+              echo "Didn't finish (exit $code)."
+            fi
+            grep -E "^FAIL " tmp/sim_out.txt | sed 's/^/- /' || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -q "SIM DONE, 0 failures" tmp/sim_out.txt
+          [ "$code" -eq 0 ] || { echo "The sim printed its result but exited $code."; exit 1; }
+
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sim-log
+          path: |
+            tmp/sim_out.txt
+            tmp/import_out.txt
+          if-no-files-found: ignore
